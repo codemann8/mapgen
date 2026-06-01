@@ -446,7 +446,7 @@ func (room *RoomState) DrawSupertile() {
 	//	)
 	//}
 
-	if drawSpriteHitboxes {
+	if drawSpriteHitboxes || oopsAll >= 0 {
 		// reset WRAM to initial supertile load:
 		room.WRAM = room.WRAMAfterLoaded
 
@@ -487,7 +487,7 @@ func (room *RoomState) DrawSupertile() {
 			}
 		}
 
-		room.DrawSpriteHitboxes(g)
+		room.DrawSpriteHitboxes(g, drawSpriteHitboxes)
 
 		room.WRAM = room.WRAMAfterLoaded
 	}
@@ -713,7 +713,7 @@ func (c *filledCircleMask) At(x, y int) color.Color {
 	return color.Alpha{0}
 }
 
-func (room *RoomState) DrawSpriteHitboxes(g draw.Image) {
+func (room *RoomState) DrawSpriteHitboxes(g draw.Image, drawHitboxes bool) {
 	wram := (&room.WRAM)[:]
 
 	//black := image.NewUniform(color.RGBA{0, 0, 0, 255})
@@ -961,6 +961,10 @@ func (room *RoomState) DrawSpriteHitboxes(g draw.Image) {
 					drawOAMSprites(&e)
 				}
 
+				if !drawHitboxes {
+					break
+				}
+
 				if !renderHitBoxes(&e) {
 					break
 				}
@@ -968,15 +972,17 @@ func (room *RoomState) DrawSpriteHitboxes(g draw.Image) {
 		}
 
 		// draw the color masked with alpha onto the src:
-		draw.DrawMask(
-			g,
-			g.Bounds(),
-			c,
-			image.Point{},
-			a,
-			image.Point{},
-			draw.Over,
-		)
+		if drawHitboxes {
+			draw.DrawMask(
+				g,
+				g.Bounds(),
+				c,
+				image.Point{},
+				a,
+				image.Point{},
+				draw.Over,
+			)
+		}
 	}
 }
 
