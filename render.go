@@ -13,8 +13,11 @@ import (
 
 	"golang.org/x/image/draw"
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/font/inconsolata"
 	"golang.org/x/image/math/fixed"
+
+	"github.com/alttpo/snes/mapping/lorom"
 )
 
 func renderAll(fname string, rooms []*RoomState, rowStart int, rowCount int) {
@@ -220,6 +223,21 @@ func renderAll(fname string, rooms []*RoomState, rowStart int, rowCount int) {
 			}(r)
 		}
 		wga.Wait()
+	}
+
+	if drawSpriteLabels {
+		for _, room := range rooms {
+			st := int(room.Supertile)
+			row := st/0x10 - rowStart
+			col := st % 0x10
+			if row < 0 || row >= rowCount {
+				continue
+			}
+
+			stx := col * supertilepx
+			sty := row * supertilepx
+			room.DrawSpriteLabels(all, stx, sty)
+		}
 	}
 
 	if err = exportPNG(fmt.Sprintf("%s.png", fname), all); err != nil {
@@ -446,7 +464,7 @@ func (room *RoomState) DrawSupertile() {
 	//	)
 	//}
 
-	if drawSpriteHitboxes || oopsAll >= 0 {
+	if drawSpriteHitboxes || drawSpriteLabels || oopsAll >= 0 {
 		// reset WRAM to initial supertile load:
 		room.WRAM = room.WRAMAfterLoaded
 
@@ -656,6 +674,28 @@ func drawShadowedString(g draw.Image, clr image.Image, dot fixed.Point26_6, s st
 	}).DrawString(s)
 }
 
+func drawShadowedStringSmall(g draw.Image, clr image.Image, dot fixed.Point26_6, s string) {
+	face := basicfont.Face7x13
+
+	for oy := -1; oy <= 1; oy++ {
+		for ox := -1; ox <= 1; ox++ {
+			(&font.Drawer{
+				Dst:  g,
+				Src:  image.Black,
+				Face: face,
+				Dot:  fixed.Point26_6{X: dot.X + fixed.I(ox), Y: dot.Y + fixed.I(oy)},
+			}).DrawString(s)
+		}
+	}
+
+	(&font.Drawer{
+		Dst:  g,
+		Src:  clr,
+		Face: face,
+		Dot:  dot,
+	}).DrawString(s)
+}
+
 func drawOutlineBox(g draw.Image, clr image.Image, x, y int, w, h int) {
 	// outline box:
 	draw.Draw(g, image.Rect(x, y, x+w, y+1), clr, image.Point{}, draw.Over)
@@ -711,6 +751,49 @@ func (c *filledCircleMask) At(x, y int) color.Color {
 		return c.a
 	}
 	return color.Alpha{0}
+}
+
+type underworldSpriteListEntry struct {
+	x        int
+	y        int
+	kind     uint8
+	overlord bool
+}
+
+func (room *RoomState) DrawSpriteLabels(g draw.Image, stx, sty int) {
+	loaded := room.WRAMAfterLoaded[:]
+	roomID := read16(loaded, 0xA0)
+
+	pointerAddr := uint32(0x09D62E) + uint32(roomID)*2
+	pointerOffs, _ := lorom.BusAddressToPak(pointerAddr)
+	spriteListPtr := read16(room.e.ROM[:], pointerOffs)
+	spriteListAddr := uint32(0x090000) | uint32(spriteListPtr)
+	spriteListOffs, _ := lorom.BusAddressToPak(spriteListAddr)
+	labelCounter := 0
+	for offs := spriteListOffs + 1; offs+2 < uint32(len(room.e.ROM)); offs += 3 {
+		firstByte := read8(room.e.ROM, offs)
+		if firstByte == 0xFF {
+			break
+		}
+
+		secondByte := read8(room.e.ROM, offs+1)
+
+		if firstByte < 0xFD { // skips keydrop sprites that are omitted in rando
+			if secondByte < 0xE0 {
+				lx := stx + (int(secondByte&0x1F) << 4)
+				ly := sty + (int(firstByte&0x1F) << 4)
+				clr := image.NewUniform(color.RGBA{255, 255, 0, 255})
+				drawShadowedStringSmall(
+					g,
+					clr,
+					fixed.Point26_6{X: fixed.I(lx), Y: fixed.I(ly + 7)},
+					fmt.Sprintf("%d", labelCounter),
+				)
+			}
+
+			labelCounter++
+		}
+	}
 }
 
 func (room *RoomState) DrawSpriteHitboxes(g draw.Image, drawHitboxes bool) {

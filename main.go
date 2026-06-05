@@ -60,6 +60,7 @@ var (
 	drawEG1                  bool
 	drawEG2                  bool
 	drawSpriteHitboxes       bool
+	drawSpriteLabels         bool
 	oopsAll                  int // sprite ID (0-255 valid), -1 = no replacement
 	excludeSprites           []uint8
 	useGammaRamp             bool
@@ -99,6 +100,7 @@ func main() {
 	flag.BoolVar(&drawEG2, "eg2", false, "create eg2.png")
 	flag.BoolVar(&drawOverlays, "overlay", false, "draw reachable overlays on eg1/eg2")
 	flag.BoolVar(&drawSpriteHitboxes, "hitboxes", false, "draw sprite hitboxes on eg1/eg2")
+	flag.BoolVar(&drawSpriteLabels, "labels", false, "draw zero-based sprite slot labels on eg1/eg2")
 	flag.StringVar(&oopsAllStr, "oopsall", "", "replace all sprites with this ID (hex)")
 	flag.StringVar(&excludeSpritesStr, "excludesprites", "", "exclude sprite IDs (comma delimited list of hex values) from -oopsall replacement")
 	flag.BoolVar(&useGammaRamp, "gamma", false, "use bsnes gamma ramp")
