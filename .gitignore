@@ -18,3 +18,4 @@ data/
 mapgen
 *.sfc
 .DS_Store
+.vscode/
