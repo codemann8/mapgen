@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,10 @@ var (
 	runFramePC         uint32
 	nmiRoutinePC       uint32
 	donePC             uint32
+
+	// Overworld screen loader
+	loadOWScreenPC uint32
+	setOWScreenPC  uint32
 )
 
 var (
@@ -50,6 +55,7 @@ var (
 var (
 	outputEntranceSupertiles bool
 	drawOverlays             bool
+	drawOWOverlays           bool
 	drawNumbers              bool
 	supertileGifs            bool
 	animateRoomDrawing       bool
@@ -70,6 +76,9 @@ var (
 	drawBG2p1                bool
 	optimizeGIFs             bool
 	staticEntranceMap        bool
+	owmap                    bool
+	owScreenList             []uint8
+	owIndividual             bool
 )
 
 var fastRomBank uint32 = 0
@@ -90,7 +99,7 @@ func main() {
 	flag.BoolVar(&optimizeGIFs, "optimize", true, "optimize GIFs for size with delta frames")
 	flag.BoolVar(&outputEntranceSupertiles, "entrancemap", false, "dump entrance-supertile map to stdout")
 	flag.BoolVar(&drawRoomPNGs, "roompngs", false, "create individual room PNGs")
-	flag.BoolVar(&drawBGLayerPNGs, "bgpngs", false, "create individual room BG layer PNGs")
+	flag.BoolVar(&drawBGLayerPNGs, "bgpngs", false, "write room BG layer PNGs; with -owmap, write overlay-only PNGs")
 	flag.BoolVar(&drawBG1p0, "bg1p0", true, "draw BG1 priority 0 tiles")
 	flag.BoolVar(&drawBG1p1, "bg1p1", true, "draw BG1 priority 1 tiles")
 	flag.BoolVar(&drawBG2p0, "bg2p0", true, "draw BG2 priority 0 tiles")
@@ -98,7 +107,7 @@ func main() {
 	flag.BoolVar(&drawNumbers, "numbers", true, "draw room numbers")
 	flag.BoolVar(&drawEG1, "eg1", false, "create eg1.png")
 	flag.BoolVar(&drawEG2, "eg2", false, "create eg2.png")
-	flag.BoolVar(&drawOverlays, "overlay", false, "draw reachable overlays on eg1/eg2")
+	flag.BoolVar(&drawOWOverlays, "overlay", true, "draw overworld BG overlays (fog, clouds, rain, shadows); with -eg1/-eg2, also tint reachable tiles")
 	flag.BoolVar(&drawSpriteHitboxes, "hitboxes", false, "draw sprite hitboxes on eg1/eg2")
 	flag.BoolVar(&drawSpriteLabels, "labels", false, "draw zero-based sprite slot labels on eg1/eg2")
 	flag.StringVar(&oopsAllStr, "oopsall", "", "replace all sprites with this ID (hex)")
@@ -112,7 +121,10 @@ func main() {
 	flag.StringVar(&entranceMinStr, "entmin", "0", "entrance ID range minimum (hex)")
 	flag.StringVar(&entranceMaxStr, "entmax", "84", "entrance ID range maximum (hex)")
 	flag.BoolVar(&staticEntranceMap, "static", false, "use static entrance->supertile map from JP 1.0")
-	flag.Parse()
+	flag.BoolVar(&owmap, "owmap", false, "render overworld maps (LW, DW, SW, LW2)")
+	owScreensStr := ""
+	flag.StringVar(&owScreensStr, "owscreens", "", "write individual overworld screen PNGs instead of world atlases; omit the list or use * for every screen ($00-$81)")
+	flag.CommandLine.Parse(normalizeOWScreensArgs(os.Args[1:]))
 
 	excludeSprites = []uint8{
 		0x04,
@@ -279,6 +291,48 @@ func main() {
 	}
 	fmt.Printf("%+v\n", roomList)
 
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "owscreens" {
+			owIndividual = true
+			owmap = true
+		}
+		if f.Name == "overlay" {
+			// Dungeon reachability tints stay opt-in; OW overlays default on.
+			drawOverlays = drawOWOverlays
+		}
+	})
+	if owScreensStr != "" && owScreensStr != "*" {
+		for owScreensStr != "" {
+			exprStr, remainder, found := strings.Cut(owScreensStr, ",")
+			if !found {
+				exprStr = owScreensStr
+			}
+			owScreensStr = remainder
+			exprStr = strings.TrimSpace(exprStr)
+			if exprStr == "" || exprStr == "*" {
+				owScreenList = nil
+				break
+			}
+			if rangeStartStr, rangeEndStr, hasRange := strings.Cut(exprStr, ".."); hasRange {
+				rs, err1 := strconv.ParseUint(strings.TrimSpace(rangeStartStr), 16, 8)
+				re, err2 := strconv.ParseUint(strings.TrimSpace(rangeEndStr), 16, 8)
+				if err1 != nil || err2 != nil {
+					continue
+				}
+				for i := uint16(rs); i <= uint16(re); i++ {
+					owScreenList = append(owScreenList, uint8(i))
+				}
+			} else {
+				r, err := strconv.ParseUint(exprStr, 16, 8)
+				if err != nil {
+					continue
+				}
+				owScreenList = append(owScreenList, uint8(r))
+			}
+		}
+		fmt.Printf("ow screens: %+v\n", owScreenList)
+	}
+
 	var err error
 
 	// create the CPU-only SNES emulator:
@@ -355,9 +409,10 @@ func main() {
 		} else {
 			romFilename += "-data"
 		}
-		fmt.Printf("chdir `%s`\n", romFilename)
-		_ = os.MkdirAll(romFilename, 0755)
-		_ = os.Chdir(romFilename)
+		outDir := filepath.Join("data", romFilename)
+		fmt.Printf("chdir `%s`\n", outDir)
+		_ = os.MkdirAll(outDir, 0755)
+		_ = os.Chdir(outDir)
 	}
 
 	if err = e.InitEmulator(); err != nil {
@@ -424,7 +479,7 @@ func main() {
 	}
 
 	// run generic processing jobs on all supertiles:
-	if true {
+	if !owmap {
 		n := runtime.NumCPU()
 		//n := 1
 
@@ -524,6 +579,12 @@ func main() {
 		if drawEG1 || drawEG2 {
 			wg.Wait()
 		}
+		return
+	}
+
+	// -owmap: render overworld screens.
+	if owmap {
+		processOverworldMap(&e)
 		return
 	}
 
@@ -777,6 +838,157 @@ func main() {
 	}
 
 	fmt.Println("main exit")
+}
+
+// normalizeOWScreensArgs lets -owscreens work with no value (export every
+// screen as its own PNG). A following token is only the list if it looks
+// like hex IDs, a range, or *; a ROM path is left as a positional arg.
+func normalizeOWScreensArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-owscreens" {
+			if i+1 >= len(args) || !looksLikeOWScreenList(args[i+1]) {
+				out = append(out, "-owscreens=")
+				continue
+			}
+		}
+		out = append(out, args[i])
+	}
+	return out
+}
+
+func looksLikeOWScreenList(s string) bool {
+	if s == "" || s == "*" {
+		return true
+	}
+	if strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f', r >= 'A' && r <= 'F':
+		case r == ',' || r == '.' || r == '*' || r == ' ':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// processOverworldMap loads and renders all OW screens for LW, DW, SW, and LW2.
+func processOverworldMap(initEmu *System) {
+	type worldDesc struct {
+		world     OWWorld
+		screens   []uint8
+		atlasName string
+		cols      int
+		rows      int
+	}
+
+	wantScreen := func(id uint8) bool {
+		if len(owScreenList) == 0 {
+			return true
+		}
+		for _, s := range owScreenList {
+			if s == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	filter := func(ids []uint8) []uint8 {
+		out := ids[:0]
+		for _, id := range ids {
+			if owIsLargeAreaChild(initEmu.ROM, id) {
+				if owIndividual && wantScreen(id) {
+					parent, _, _ := owParentAndQuadrant(initEmu.ROM, id)
+					fmt.Printf("OW screen %02X: skip (quadrant of %02X)\n", id, parent)
+				}
+				continue
+			}
+			if wantScreen(id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	// Build screen ID lists.
+	lwScreens := make([]uint8, 0x40)
+	for i := range lwScreens {
+		lwScreens[i] = uint8(i)
+	}
+	dwScreens := make([]uint8, 0x40)
+	for i := range dwScreens {
+		dwScreens[i] = uint8(i + 0x40)
+	}
+	swScreens := []uint8{0x80, 0x81}
+	lw2Screens := make([]uint8, 0x40)
+	copy(lw2Screens, lwScreens)
+	lwScreens = filter(lwScreens)
+	dwScreens = filter(dwScreens)
+	swScreens = filter(swScreens)
+	lw2Screens = filter(lw2Screens)
+
+	worlds := []worldDesc{
+		{OWWorldLW, lwScreens, "lw", 8, 8},
+		{OWWorldDW, dwScreens, "dw", 8, 8},
+		{OWWorldSW, swScreens, "sw", 2, 1},
+		{OWWorldLW2, lw2Screens, "lw2", 8, 8},
+	}
+
+	for _, wd := range worlds {
+		if len(wd.screens) == 0 {
+			continue
+		}
+		screens := make([]*OWScreen, len(wd.screens))
+		for i, id := range wd.screens {
+			screens[i] = &OWScreen{
+				ScreenID: id,
+				World:    wd.world,
+			}
+		}
+
+		// Process screens in parallel.
+		n := runtime.NumCPU()
+		jobs := make(chan func(), n)
+		wg := &sync.WaitGroup{}
+		for i := 0; i < n; i++ {
+			go func() {
+				for job := range jobs {
+					job()
+				}
+			}()
+		}
+
+		for _, s := range screens {
+			s := s
+			wg.Add(1)
+			jobs <- func() {
+				defer func() {
+					wg.Done()
+					if r := recover(); r != nil {
+						fmt.Fprintf(os.Stderr, "OW %s screen %02X: panic: %v\n%s\n", s.World, s.ScreenID, r, debug.Stack())
+					}
+				}()
+				processOWScreen(s, initEmu)
+				if owIndividual && s.Rendered != nil {
+					if err := exportOWScreenImages(s); err != nil {
+						fmt.Fprintf(os.Stderr, "OW %s screen %02X: write: %v\n", s.World, s.ScreenID, err)
+						return
+					}
+				}
+			}
+		}
+
+		wg.Wait()
+		close(jobs)
+
+		if !owIndividual {
+			renderAllOW(wd.atlasName, screens, wd.cols, wd.rows)
+		}
+	}
 }
 
 func processRoom(room *RoomState, initEmu *System, roomFn func(room *RoomState)) {
@@ -1600,6 +1812,173 @@ func setupAlttp(e *System) {
 		// patch out LoadSongBank#_008888
 		a = newEmitterAt(e, fastRomBank|0x00_8888, true)
 		a.RTS()
+		a.WriteTextTo(e.Logger)
+	}
+
+	{
+		// Bank $02 trampoline. LoadOverworldScreenProperties, palette helpers,
+		// and DrawOverworldQuadrantsAndOverlays all RTS, so they must be JSRed
+		// from bank $02. JSL into this routine from bank $00.
+		const owBuild02 uint32 = 0x02_5300
+		a = asm.NewEmitter(e.HWIO.Dyn[owBuild02&0xFFFF-0x5000:], true)
+		a.SetBase(fastRomBank | owBuild02)
+
+		a.SEP(0x30)
+		a.PHB()
+		a.PHK()
+		a.PLB()
+
+		a.STZ_dp(0x1B)
+		a.LDA_imm8_b(0xFF)
+		a.STA_abs(0x040C)
+		a.STZ_abs(0x0458)
+		a.STZ_abs(0x04AC)
+		a.STZ_abs(0x0696)
+		a.STZ_abs(0x0697)
+
+		a.Comment("ConfigureSpriteSet")
+		a.JSL(fastRomBank | 0x00_FC41)
+
+		a.Comment("LoadOverworldScreenProperties")
+		a.REP(0x20)
+		a.JSR_abs(0xE2EF)
+		a.SEP(0x30)
+
+		// Special OW sheets are LoadSpecialOverworld .gfx_AA3/.gfx_AA2,
+		// indexed by $A0-$80 (not $8A). $80 Master Sword is $A0=$180 → 0;
+		// $81 Zora's Domain is $A0=$182 → 2. Pack 0 is $0C (woods);
+		// pack 2 is $0E (Zora + King Zora).
+		a.LDA_dp(0x8A)
+		a.CMP_imm8_b(0x80)
+		a.BCC("owGfxNormal")
+		a.LDX_imm8_b(0x00)
+		a.CMP_imm8_b(0x81)
+		a.BNE("owGfxIndex")
+		a.LDX_imm8_b(0x02)
+		a.Label("owGfxIndex")
+		a.LDA_abs_x(0xE575)
+		a.STA_abs(0x0AA3)
+		a.LDA_abs_x(0xE585)
+		a.STA_abs(0x0AA2)
+		a.Label("owGfxNormal")
+
+		a.LDY_imm8_b(0x5A)
+		a.LDA_dp(0x8A)
+		a.AND_imm8_b(0x3F)
+		a.CMP_imm8_b(0x03)
+		a.BEQ("owAnimDM")
+		a.CMP_imm8_b(0x05)
+		a.BEQ("owAnimDM")
+		a.CMP_imm8_b(0x07)
+		a.BEQ("owAnimDM")
+		a.BRA("owAnimGo")
+		a.Label("owAnimDM")
+		a.LDY_imm8_b(0x58)
+		a.Label("owAnimGo")
+
+		a.Comment("DecompressAnimatedOverworldTiles")
+		a.JSL(fastRomBank | 0x00_D3D4)
+		a.Comment("InitializeTilesets")
+		a.JSL(fastRomBank | 0x00_E1DB)
+		// Set 0 is $FF/$FF (keep $0AAD/$0AAE). Seed Link's-house-exit
+		// sprite-aux values (room $0104 set $15) so $2B guards stay
+		// green instead of inheriting desert $00/$02. Do not seed
+		// $0AB5 — that is OW BG2 and $FF slots would keep grass on SW.
+		a.LDA_imm8_b(0x03)
+		a.STA_abs(0x0AAD)
+		a.LDA_imm8_b(0x01)
+		a.STA_abs(0x0AAE)
+
+		a.Comment("OverworldLoadScreensPaletteSet")
+		a.JSR_abs(0xC3F6)
+
+		a.LDA_dp(0x8A)
+		a.CMP_imm8_b(0x80)
+		a.BCS("owPalSpecial")
+		a.TAX()
+		a.LDA_long_x(0x7E_FD40)
+		a.STA_dp(0x00)
+		a.LDA_long_x(fastRomBank | 0x00_FD1C)
+		a.BRA("owPalLoad")
+		a.Label("owPalSpecial")
+		a.LDX_imm8_b(0x00)
+		a.CMP_imm8_b(0x81)
+		a.BNE("owPalIndex")
+		a.LDX_imm8_b(0x02)
+		a.Label("owPalIndex")
+		a.LDA_abs_x(0xE5A5)
+		a.STA_dp(0x00)
+		a.LDA_abs_x(0xE595)
+		a.Label("owPalLoad")
+		a.Comment("OverworldPalettesLoader")
+		a.JSL(fastRomBank | 0x0C_FF18)
+		a.Comment("SetOverworldBackgroundColor")
+		a.JSL(fastRomBank | 0x0C_FF91)
+		// SpecialOverworld_CopyPalettesToCache blacks sprite pals for the
+		// mosaic fade-in. Use the normal full copy so OAM keeps its colors.
+		a.Comment("Overworld_CopyPalettesToCache_WithPrep")
+		a.JSR_abs(0xC3C3)
+
+		// Lost Woods ($00/$40/$80): Module08 writes mushroom item $1E
+		// into $7EBD40 so NMI can DMA it to sprite tile $24.
+		a.LDA_dp(0x8A)
+		a.AND_imm8_b(0x3F)
+		a.BNE("owNoShroom")
+		a.LDA_imm8_b(0x1E)
+		a.Comment("WriteTo4BPPBuffer_item_gfx mushroom")
+		a.JSL(fastRomBank | 0x00_D52D)
+		a.Label("owNoShroom")
+
+		a.REP(0x30)
+		a.Comment("DrawOverworldQuadrantsAndOverlays")
+		a.JSR_abs(0xEC29)
+
+		if drawOWOverlays || drawBGLayerPNGs {
+			// BG1 overlay (fog, clouds, rain) when the screen has one.
+			// Must run after the map16 draw — that routine wipes $7E4000.
+			a.Comment("ReloadSubscreenOverlay")
+			a.JSR_abs(0xAE40)
+			a.SEP(0x30)
+			// Overlay load sets $17/$0710 for an NMI tilemap upload we do not
+			// need (we read $7E4000). $0710 would also skip item-gfx DMA.
+			a.STZ_dp(0x17)
+			a.STZ_abs(0x0710)
+			a.STZ_dp(0x11)
+		}
+
+		a.PLB()
+		a.RTL()
+
+		if err = a.Finalize(); err != nil {
+			panic(err)
+		}
+		a.WriteTextTo(e.Logger)
+	}
+
+	{
+		// $00:5600 sets $8A/$040A then JSL the bank $02 builder.
+		const owLoaderAddr uint32 = 0x00_5600
+		a = asm.NewEmitter(e.HWIO.Dyn[owLoaderAddr&0xFFFF-0x5000:], true)
+		a.SetBase(fastRomBank | owLoaderAddr)
+
+		a.SEP(0x30)
+		loadOWScreenPC = a.Label("loadOWScreen") | fastRomBank
+		setOWScreenPC = a.Label("setOWScreenImm") + 1
+		a.LDA_imm8_b(0x2C)
+		a.STA_dp(0x8A)
+		a.STA_abs(0x040A)
+		a.STZ_dp(0x8B)
+		a.STZ_abs(0x040B)
+
+		a.JSL(fastRomBank | 0x02_5300)
+		// NMI copies animated OW tiles (water, etc.) from WRAM into VRAM.
+		a.JSR_abs(0x85FC)
+		a.JSR_abs(0x89E0)
+		a.JMP_abs_imm16_w(uint16(donePC))
+
+		if err = a.Finalize(); err != nil {
+			panic(err)
+		}
 		a.WriteTextTo(e.Logger)
 	}
 

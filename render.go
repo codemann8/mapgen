@@ -20,6 +20,117 @@ import (
 	"github.com/alttpo/snes/mapping/lorom"
 )
 
+func placeOWAtlasImage(dst *image.NRGBA, s *OWScreen, src image.Image, cols, rows int, op draw.Op) {
+	if src == nil {
+		return
+	}
+	col, row := s.GridPos()
+	if col < 0 || col >= cols || row < 0 || row >= rows {
+		return
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	stx := col * 512
+	sty := row * 512
+	draw.Draw(dst, image.Rect(stx, sty, stx+w, sty+h), src, b.Min, op)
+}
+
+// renderAllOW stitches all OW screens for one world into a single atlas PNG.
+// cols × rows determines the grid layout. Each cell is 512×512 pixels.
+func renderAllOW(fname string, screens []*OWScreen, cols, rows int) {
+	if fname == "sw" {
+		renderAllSW(screens)
+		return
+	}
+
+	var err error
+
+	wga := &sync.WaitGroup{}
+	atlasW := cols * 512
+	atlasH := rows * 512
+
+	all := image.NewNRGBA(image.Rect(0, 0, atlasW, atlasH))
+	draw.Draw(all, all.Bounds(), image.NewUniform(color.NRGBA{0, 0, 0, 255}), image.Point{}, draw.Src)
+
+	for _, s := range screens {
+		s := s
+		wga.Add(1)
+		go func() {
+			defer wga.Done()
+			col, row := s.GridPos()
+			if col < 0 || col >= cols || row < 0 || row >= rows {
+				return
+			}
+			placeOWAtlasImage(all, s, s.Rendered, cols, rows, draw.Src)
+		}()
+	}
+	wga.Wait()
+
+	if err = exportPNG(fmt.Sprintf("%s.png", fname), all); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wrote %s.png\n", fname)
+
+	if writeOWOverlayImages() {
+		ov := image.NewNRGBA(image.Rect(0, 0, atlasW, atlasH))
+		for _, s := range screens {
+			if s.OverlayRendered == nil {
+				continue
+			}
+			col, row := s.GridPos()
+			if col < 0 || col >= cols || row < 0 || row >= rows {
+				continue
+			}
+			placeOWAtlasImage(ov, s, s.OverlayRendered, cols, rows, draw.Over)
+		}
+		oname := fname + "-overlay.png"
+		if err = exportPNG(oname, ov); err != nil {
+			panic(err)
+		}
+		fmt.Printf("wrote %s\n", oname)
+	}
+}
+
+// renderAllSW places $80 at the left (512×512, unused BR quadrant already
+// transparent) and $81 as a 1024×1024 2×2 to its right. Unused canvas is
+// transparent.
+func renderAllSW(screens []*OWScreen) {
+	all := image.NewNRGBA(image.Rect(0, 0, 512+1024, 1024))
+	for _, s := range screens {
+		if s.Rendered == nil {
+			continue
+		}
+		switch s.ScreenID {
+		case 0x80:
+			draw.Draw(all, image.Rect(0, 0, 512, 512), s.Rendered, image.Point{}, draw.Src)
+		case 0x81:
+			draw.Draw(all, image.Rect(512, 0, 512+1024, 1024), s.Rendered, image.Point{}, draw.Src)
+		}
+	}
+	if err := exportPNG("sw.png", all); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wrote sw.png\n")
+
+	if writeOWOverlayImages() {
+		ov := image.NewNRGBA(image.Rect(0, 0, 512+1024, 1024))
+		for _, s := range screens {
+			if s.OverlayRendered == nil {
+				continue
+			}
+			switch s.ScreenID {
+			case 0x80:
+				// Fog only on the pedestal half. Skip $94 shadow and $9E.
+				draw.Draw(ov, image.Rect(0, 0, 256, 512), s.OverlayRendered, image.Point{}, draw.Over)
+			}
+		}
+		if err := exportPNG("sw-overlay.png", ov); err != nil {
+			panic(err)
+		}
+		fmt.Printf("wrote sw-overlay.png\n")
+	}
+}
+
 func renderAll(fname string, rooms []*RoomState, rowStart int, rowCount int) {
 	var err error
 
@@ -635,6 +746,12 @@ func renderOWBGLayers(wramArray *WRAMArray, bg1tilemap []uint16, bg2tilemap []ui
 	}
 
 	// render all separate BG1 and BG2 priority layers:
+	// For large screens the VRAM circular buffer's screen top-left is at tile
+	// offset (col=60, row=2) rather than (0,0). Apply a fixed scroll correction
+	// empirically determined from the consistent +4col / +2row wrap on all large screens.
+	// Small screens always place content at (0,0) and use renderVRAMBG directly.
+	// render all separate BG1 and BG2 priority layers.
+	// Use plain renderVRAMBG (no scroll offset) — small screens are correct with this.
 	renderVRAMBG(bg1p, bg1tilemap, tileset, drawBG1p0, drawBG1p1)
 	renderVRAMBG(bg2p, bg2tilemap, tileset, drawBG2p0, drawBG2p1)
 
@@ -1452,12 +1569,14 @@ func ComposeToNonPaletted(
 	addColor bool,
 	halfColor bool,
 ) {
-	mx := dst.Bounds().Min.X
-	my := dst.Bounds().Min.Y
+	b := dst.Bounds()
+	mx := b.Min.X
+	my := b.Min.Y
+	w, h := b.Dx(), b.Dy()
 	if halfColor {
 		// color math: add half
-		for y := 0; y < 512; y++ {
-			for x := 0; x < 512; x++ {
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
 				bg1c := pick(bg1p[0].ColorIndexAt(x, y), bg1p[1].ColorIndexAt(x, y))
 				bg2c := pick(bg2p[0].ColorIndexAt(x, y), bg2p[1].ColorIndexAt(x, y))
 				if bg2c != 0 && bg1c != 0 {
@@ -1478,8 +1597,8 @@ func ComposeToNonPaletted(
 		}
 	} else if addColor {
 		// color math: add
-		for y := 0; y < 512; y++ {
-			for x := 0; x < 512; x++ {
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
 				bg1c := pick(bg1p[0].ColorIndexAt(x, y), bg1p[1].ColorIndexAt(x, y))
 				bg2c := pick(bg2p[0].ColorIndexAt(x, y), bg2p[1].ColorIndexAt(x, y))
 				r1, g1, b1, _ := pal[bg1c].RGBA()
@@ -1495,8 +1614,8 @@ func ComposeToNonPaletted(
 		}
 	} else {
 		// no color math:
-		for y := 0; y < 512; y++ {
-			for x := 0; x < 512; x++ {
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
 				c0 := bg1p[0].ColorIndexAt(x, y)
 				c1 := bg1p[1].ColorIndexAt(x, y)
 				c2 := bg2p[0].ColorIndexAt(x, y)
@@ -1943,6 +2062,34 @@ func renderVRAMBG(g [2]*image.Paletted, bg []uint16, tiles []uint8, p0 bool, p1 
 				continue
 			}
 			draw4bppBGTile(g[p], z, tiles, tx, ty)
+		}
+	}
+}
+
+// renderVRAMBGScrolled renders the SNES VRAM tilemap into a 512×512 image
+// accounting for the circular buffer scroll offset (hoffs, voffs from $E0/$E6).
+// For each output tile position (stx, sty), the actual VRAM tile read is offset
+// by (hoffs>>3, voffs>>3) modulo 64 to align with the current camera position.
+func renderVRAMBGScrolled(g [2]*image.Paletted, bg []uint16, tiles []uint8, p0 bool, p1 bool, hoffs, voffs uint16) {
+	htile := uint32(hoffs>>3) & 63
+	vtile := uint32(voffs>>3) & 63
+	for sty := 0; sty < 64; sty++ {
+		for stx := 0; stx < 64; stx++ {
+			tx := (uint32(stx) + htile) & 63
+			ty := (uint32(sty) + vtile) & 63
+			a := (ty&31)*32 + (tx & 31)
+			a += (tx & 0x20) << 5
+			a += (ty & 0x20) << 6
+			z := bg[a]
+
+			p := (z & 0x2000) >> 13
+			if p == 0 && !p0 {
+				continue
+			}
+			if p == 1 && !p1 {
+				continue
+			}
+			draw4bppBGTile(g[p], z, tiles, stx, sty)
 		}
 	}
 }

@@ -12,6 +12,12 @@ func (c *DMARegs) srcB() byte { return c[4] }
 func (c *DMARegs) sizL() byte { return c[5] }
 func (c *DMARegs) sizH() byte { return c[6] }
 
+func (c *DMARegs) SetSrc(v uint32) {
+	c[2] = byte(v & 0xFF)
+	c[3] = byte((v >> 8) & 0xFF)
+	c[4] = byte((v >> 16) & 0xFF)
+}
+
 type DMAChannel struct{}
 
 func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
@@ -31,8 +37,9 @@ func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
 	//}
 
 	if regs.ctrl()&0x80 != 0 {
-		// PPU -> CPU
-		panic("PPU -> CPU DMA transfer not supported!")
+		// PPU -> CPU: not fully implemented.
+		// For OW rendering we don't need to read back PPU memory; silently skip.
+		return
 	} else {
 		// CPU -> PPU
 		if h.s.Logger != nil {
@@ -52,6 +59,7 @@ func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
 				}
 				siz--
 				if siz == 0 {
+					regs.SetSrc(aSrc)
 					break copyloop
 				}
 				break
@@ -67,6 +75,7 @@ func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
 				}
 				siz--
 				if siz == 0 {
+					regs.SetSrc(aSrc)
 					break copyloop
 				}
 				// p+1
@@ -80,6 +89,7 @@ func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
 				}
 				siz--
 				if siz == 0 {
+					regs.SetSrc(aSrc)
 					break copyloop
 				}
 				break
@@ -88,7 +98,24 @@ func (c *DMAChannel) Transfer(regs *DMARegs, ch int, h *HWIO) {
 			case 3:
 				panic("mode 3!!!")
 			case 4:
-				panic("mode 4!!!")
+				// 4-register cycling: writes to (dest, dest+1, dest+2, dest+3) in sequence
+				regOff := uint32(0)
+				for {
+					h.Write(bDestAddr+regOff, h.s.Bus.EaRead(aSrc))
+					regOff = (regOff + 1) & 3
+					if !fixed {
+						if incr {
+							aSrc = ((aSrc&0xFFFF)+1)&0xFFFF + aSrc&0xFF0000
+						} else {
+							aSrc = ((aSrc&0xFFFF)-1)&0xFFFF + aSrc&0xFF0000
+						}
+					}
+					siz--
+					if siz == 0 {
+						regs.SetSrc(aSrc)
+						break copyloop
+					}
+				}
 			case 5:
 				panic("mode 5!!!")
 			case 6:
@@ -313,9 +340,9 @@ func (h *HWIO) Write(address uint32, value byte) {
 	}
 	if offs == 0x2104 {
 		// OAMDATA
-		h.s.OAM[h.PPU.oamadd] = value
-
-		// TODO: how to wrap this?
+		if h.PPU.oamadd < 544 {
+			h.s.OAM[h.PPU.oamadd] = value
+		}
 		h.PPU.oamadd = h.PPU.oamadd + 1
 		if h.PPU.oamadd >= 544 {
 			h.PPU.oamadd = 0
@@ -351,9 +378,9 @@ func (h *HWIO) Write(address uint32, value byte) {
 			break
 		}
 		h.PPU.addrRemapping = (value & 0x0C) >> 2
-		if h.PPU.addrRemapping != 0 {
-			fmt.Printf("unsupported VRAM address remapping mode %d\n", h.PPU.addrRemapping)
-		}
+		// Remapping modes 1-3 rearrange VRAM word addresses for tile access patterns.
+		// We ignore the remap and treat all writes as sequential (mode 0 behavior).
+		// The visual result may differ from hardware for remapped tile data.
 		//if h.s.Logger != nil {
 		//	fmt.Fprintf(h.s.Logger, "PC=$%06x\n", h.s.GetPC())
 		//	fmt.Fprintf(h.s.Logger, "VMAIN = $%02x\n", value)
@@ -380,17 +407,17 @@ func (h *HWIO) Write(address uint32, value byte) {
 	}
 	if offs == 0x2118 {
 		// VMDATAL
-		h.s.VRAM[h.PPU.addr<<1] = value
+		h.s.VRAM[(h.PPU.addr&0x7FFF)<<1] = value
 		if h.PPU.incrMode == false {
-			h.PPU.addr += h.PPU.incrAmt
+			h.PPU.addr = (h.PPU.addr + h.PPU.incrAmt) & 0x7FFF
 		}
 		return
 	}
 	if offs == 0x2119 {
 		// VMDATAH
-		h.s.VRAM[(h.PPU.addr<<1)+1] = value
+		h.s.VRAM[((h.PPU.addr&0x7FFF)<<1)+1] = value
 		if h.PPU.incrMode == true {
-			h.PPU.addr += h.PPU.incrAmt
+			h.PPU.addr = (h.PPU.addr + h.PPU.incrAmt) & 0x7FFF
 		}
 		return
 	}
